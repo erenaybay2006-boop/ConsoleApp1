@@ -1,0 +1,215 @@
+﻿@page "/"
+@inject IJSRuntime JS
+@using System.Text.Json
+
+<PageTitle>Gezi Katılımcılar</PageTitle>
+
+<div class="mobile-shell">
+    <header class="app-header">
+        <div><p class="eyebrow">Gezi Kayıt Sistemi</p><h1>Katılımcılar</h1></div>
+        <button class="theme-button" type="button" @onclick="CycleTheme" title="Temayı değiştir">🎨</button>
+    </header>
+
+    <main>
+        <section class="card folder-card">
+            <div class="section-title"><h2>Kayıt Klasörü</h2><button class="text-button" type="button" @onclick="ShowCreateFolder">+ Yeni</button></div>
+            <select class="field select-field" value="@CurrentFolderId" @onchange="SelectFolder">
+                @foreach (var folder in Folders)
+                {
+                    <option value="@folder.Id">@folder.Name (@folder.Participants.Count)</option>
+                }
+            </select>
+            @if (_showFolderForm)
+            {
+                <div class="inline-form"><input class="field" placeholder="Klasör adı" @bind="_newFolderName" /><button class="primary small" type="button" @onclick="CreateFolder">Oluştur</button></div>
+            }
+        </section>
+
+        <section class="card">
+            <div class="section-title"><h2>Yeni Katılımcı</h2></div>
+            <div class="form-grid">
+                <label>Ad Soyad<input class="field" placeholder="Örn. Ayşe Yılmaz" @bind="_name" @bind:event="oninput" /></label>
+                <label>T.C. Kimlik Numarası<input class="field" inputmode="numeric" maxlength="11" placeholder="11 haneli TC" @bind="_nationalId" @bind:event="oninput" /></label>
+                <label>Telefon Numarası<input class="field" inputmode="tel" maxlength="11" placeholder="05xxxxxxxxx" @bind="_phone" @bind:event="oninput" /></label>
+            </div>
+            @if (!string.IsNullOrWhiteSpace(_error)) { <div class="alert">@_error</div> }
+            <button class="primary full" type="button" @onclick="AddParticipant">Katılımcı Ekle</button>
+        </section>
+
+        <section class="card list-card">
+            <div class="section-title"><h2>Kayıtlı Katılımcılar</h2><span class="count-badge">@FilteredParticipants.Count</span></div>
+            <input class="field search" placeholder="İsim veya T.C. ara" @bind="_search" @bind:event="oninput" />
+            @if (FilteredParticipants.Count == 0)
+            {
+                <div class="empty">Bu klasörde henüz kayıt bulunmuyor.</div>
+            }
+            else
+            {
+                <div class="participant-list">
+                    @foreach (var participant in FilteredParticipants)
+                    {
+                        <article class="participant">
+                            <div class="participant-number">@participant.Sequence</div>
+                            <div class="participant-info"><strong>@participant.FullName</strong><span>T.C.: @participant.NationalId</span><span>Telefon: @participant.Phone</span></div>
+                            <button class="delete-button" type="button" @onclick="() => DeleteParticipant(participant.Id)">Sil</button>
+                        </article>
+                    }
+                </div>
+            }
+            <button class="pdf-button full" type="button" @onclick="ExportPdf">PDF olarak yazdır / kaydet</button>
+        </section>
+    </main>
+</div>
+
+@code {
+    private readonly List<ParticipantFolder> Folders = new();
+    private const string StorageKey = "gezi-mobil-kayitlari-v1";
+    private const string ThemeKey = "gezi-mobil-tema";
+    private readonly string[] _themes = ["light", "dark", "blue", "green"];
+    private string CurrentFolderId = "";
+    private string _name = "";
+    private string _nationalId = "";
+    private string _phone = "";
+    private string _search = "";
+    private string _newFolderName = "";
+    private string _error = "";
+    private string _theme = "light";
+    private bool _showFolderForm;
+    private bool _loaded;
+
+    private ParticipantFolder CurrentFolder => Folders.FirstOrDefault(folder => folder.Id == CurrentFolderId) ?? Folders.FirstOrDefault() ?? new ParticipantFolder();
+
+    private IReadOnlyList<Participant> FilteredParticipants
+    {
+        get
+        {
+            var participants = CurrentFolder.Participants;
+            if (string.IsNullOrWhiteSpace(_search)) return participants;
+            return participants.Where(participant => participant.FullName.Contains(_search, StringComparison.CurrentCultureIgnoreCase) || participant.NationalId.Contains(_search, StringComparison.Ordinal)).ToList();
+        }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _loaded) return;
+        _loaded = true;
+        var saved = await JS.InvokeAsync<string>("localStorageInterop.getItem", StorageKey);
+        if (!string.IsNullOrWhiteSpace(saved))
+        {
+            try
+            {
+                var storedFolders = JsonSerializer.Deserialize<List<ParticipantFolder>>(saved);
+                if (storedFolders is { Count: > 0 }) Folders.AddRange(storedFolders);
+            }
+            catch { }
+        }
+        if (Folders.Count == 0)
+            Folders.Add(new ParticipantFolder { Id = Guid.NewGuid().ToString("N"), Name = "Genel", Participants = new List<Participant>() });
+        CurrentFolderId = Folders[0].Id;
+        _theme = await JS.InvokeAsync<string>("localStorageInterop.getItem", ThemeKey) ?? "light";
+        await ApplyTheme();
+        StateHasChanged();
+    }
+
+    private async Task Save() => await JS.InvokeVoidAsync("localStorageInterop.setItem", StorageKey, JsonSerializer.Serialize(Folders));
+
+    private async Task SelectFolder(ChangeEventArgs args)
+    {
+        CurrentFolderId = args.Value?.ToString() ?? "";
+        _search = "";
+        await Task.CompletedTask;
+    }
+
+    private void ShowCreateFolder()
+    {
+        _showFolderForm = true;
+        _newFolderName = "";
+    }
+
+    private async Task CreateFolder()
+    {
+        var name = _newFolderName.Trim();
+        if (string.IsNullOrWhiteSpace(name) || Folders.Any(folder => string.Equals(folder.Name, name, StringComparison.CurrentCultureIgnoreCase)))
+        {
+            _error = "Farklı ve geçerli bir klasör adı girin.";
+            return;
+        }
+        var folder = new ParticipantFolder { Id = Guid.NewGuid().ToString("N"), Name = name, Participants = new List<Participant>() };
+        Folders.Add(folder);
+        CurrentFolderId = folder.Id;
+        _newFolderName = "";
+        _showFolderForm = false;
+        _error = "";
+        await Save();
+    }
+
+    private async Task AddParticipant()
+    {
+        _error = "";
+        var name = _name.Trim();
+        if (string.IsNullOrWhiteSpace(name)) { _error = "Ad Soyad alanı boş bırakılamaz."; return; }
+        if (name.Any(character => !char.IsLetter(character) && !char.IsWhiteSpace(character))) { _error = "Ad Soyad yalnızca harf ve boşluk içerebilir."; return; }
+        if (name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length < 2) { _error = "Ad ve soyad en az iki kelime olmalıdır."; return; }
+        if (_nationalId.Length != 11 || !_nationalId.All(char.IsDigit) || _nationalId.StartsWith('0')) { _error = "T.C. 0 ile başlamayan 11 haneli rakam olmalıdır."; return; }
+        if (Folders.SelectMany(folder => folder.Participants).Any(participant => participant.NationalId == _nationalId)) { _error = "Bu T.C. Kimlik Numarası ile daha önce kayıt yapılmış."; return; }
+        if (_phone.Length != 11 || !_phone.All(char.IsDigit) || !_phone.StartsWith("05", StringComparison.Ordinal)) { _error = "Telefon 05 ile başlamalı ve 11 haneli olmalıdır."; return; }
+
+        CurrentFolder.Participants.Add(new Participant
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Sequence = CurrentFolder.Participants.Count + 1,
+            FullName = string.Join(" ", name.Split(' ', StringSplitOptions.RemoveEmptyEntries)),
+            NationalId = _nationalId.Trim(),
+            Phone = _phone.Trim()
+        });
+        _name = "";
+        _nationalId = "";
+        _phone = "";
+        await Save();
+    }
+
+    private async Task DeleteParticipant(string participantId)
+    {
+        var participant = CurrentFolder.Participants.FirstOrDefault(item => item.Id == participantId);
+        if (participant is null) return;
+        var confirmed = await JS.InvokeAsync<bool>("confirm", $"{participant.FullName} adlı katılımcı silinsin mi?");
+        if (!confirmed) return;
+        CurrentFolder.Participants.Remove(participant);
+        for (var index = 0; index < CurrentFolder.Participants.Count; index++) CurrentFolder.Participants[index].Sequence = index + 1;
+        await Save();
+    }
+
+    private async Task ExportPdf()
+    {
+        var rows = string.Join("", CurrentFolder.Participants.Select(participant => $"<tr><td>{Escape(participant.Sequence.ToString())}</td><td>{Escape(participant.FullName)}</td><td>{Escape(participant.NationalId)}</td><td>{Escape(participant.Phone)}</td></tr>"));
+        var html = "<h1>Gezi Katılımcı Listesi</h1><h2>" + Escape(CurrentFolder.Name) + "</h2><table><thead><tr><th>Sıra No</th><th>Ad Soyad</th><th>T.C.</th><th>Telefon</th></tr></thead><tbody>" + rows + "</tbody></table>";
+        await JS.InvokeVoidAsync("printHtml", html);
+    }
+
+    private async Task CycleTheme()
+    {
+        var currentIndex = Array.IndexOf(_themes, _theme);
+        _theme = _themes[(currentIndex + 1) % _themes.Length];
+        await JS.InvokeVoidAsync("localStorageInterop.setItem", ThemeKey, _theme);
+        await ApplyTheme();
+    }
+
+    private async Task ApplyTheme() => await JS.InvokeVoidAsync("setTheme", _theme);
+    private static string Escape(string value) => System.Net.WebUtility.HtmlEncode(value);
+
+    private sealed class ParticipantFolder
+    {
+        public string Id { get; set; } = "";
+        public string Name { get; set; } = "";
+        public List<Participant> Participants { get; set; } = new();
+    }
+
+    private sealed class Participant
+    {
+        public string Id { get; set; } = "";
+        public int Sequence { get; set; }
+        public string FullName { get; set; } = "";
+        public string NationalId { get; set; } = "";
+        public string Phone { get; set; } = "";
+    }
+}
